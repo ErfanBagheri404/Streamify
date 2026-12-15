@@ -233,22 +233,37 @@ test('queue reads locale from a live ref, not a captured settings object', () =>
   assert.match(pc, /cacheNotifyLanguageRef\.current = settings\.language/);
 });
 
-test('the run announces itself before the first track finishes', () => {
-  // A batch takes a while; if the only post lands after track 1 completes the
-  // user sees nothing for the whole first batch.
+test('the run announces itself only after real cache work is found', () => {
+  // The queue is polled every 130s; an empty scan must not post a sticky
+  // notice that describes work which never starts.
   const start = pc.indexOf('const processLikedSongsCacheQueue');
   const end = pc.indexOf('}, [resolveTrackStreamUrl', start);
   const body = pc.slice(start, end);
   const seed = body.indexOf('if (!cacheRunSeededRef.current) {');
   assert.ok(seed > -1, 'seed block missing');
-  // Scope to the seed block: the cooldown-exit post also passes force=true, so
-  // a plain indexOf would find that one and report a false pass.
   const seedEnd = body.indexOf('\n    }', seed);
   const seedBlock = body.slice(seed, seedEnd > -1 ? seedEnd : body.length);
-  const post = seedBlock.indexOf('postCacheNotification(0, true);');
-  assert.ok(post > -1, 'no forced post inside the seed block (run never announces itself)');
+  assert.doesNotMatch(seedBlock, /postCacheNotification\(0, true\);/,
+    'an empty scan must not announce a run');
+  const noTrack = body.indexOf('if (!nextTrackToCache) {');
+  const stream = body.indexOf('await resolveTrackStreamUrl(nextTrackToCache)');
+  const announce = body.indexOf('if (!announcedRun) {');
+  assert.ok(noTrack > -1 && stream > noTrack && announce > stream,
+    'announce only after a track survived the scan and stream resolution');
+  assert.match(body.slice(announce, announce + 120), /announcedRun = true;[\s\S]*postCacheNotification\(0, true\);/);
   const progressPost = body.indexOf('postCacheNotification(0, false);');
-  assert.ok(progressPost > seedEnd, 'entry post must come before the per-track post');
+  assert.ok(progressPost > announce, 'entry post must come before the per-track post');
+});
+
+test('dismiss clears the native notification even after a JS reload', () => {
+  const notifier = fs.readFileSync(path.join(root, 'modules/cacheQueueNotifier.ts'), 'utf8');
+  const start = notifier.indexOf('export async function dismissCacheNotification');
+  const end = notifier.indexOf('/** Test seam', start);
+  assert.ok(start > -1 && end > start, 'dismiss function seam missing');
+  const body = notifier.slice(start, end);
+  assert.doesNotMatch(body, /if \(!shown\)/,
+    'module-level shown resets after reload while the sticky OS notice remains');
+  assert.match(body, /dismissNotificationAsync/);
 });
 
 test('counters are seeded once per run, then reset on exit', () => {
