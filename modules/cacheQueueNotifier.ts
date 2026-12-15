@@ -162,9 +162,9 @@ export async function updateCacheNotification(
 export async function dismissCacheNotification(): Promise<void> {
   lastPostedText = null;
   lastPostedAt = null;
-  if (!shown) {
-    return;
-  }
+  // Always ask the OS to clear it. `shown` lives in JS module memory, so it
+  // resets to false after a reload while the sticky Android notification can
+  // still be on screen. Skipping the native dismiss there orphaned it.
   shown = false;
   try {
     await Notifications.dismissNotificationAsync(CACHE_NOTIFICATION_ID);
