@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import {
   Animated,
   Image,
+  ScrollView,
   StyleSheet,
   TextInput,
   TouchableOpacity,
@@ -280,6 +281,11 @@ export default function OnboardingScreen({ navigation, route }: OnboardingScreen
           />
         </View>
 
+        <ScrollView
+          style={styles.contentScroll}
+          contentContainerStyle={styles.contentContainer}
+          showsVerticalScrollIndicator={false}
+        >
         {/* Globe Image */}
         <View style={[styles.imageContainer, { marginTop: insets.top + 60 }]}>
           <Image
@@ -351,6 +357,7 @@ export default function OnboardingScreen({ navigation, route }: OnboardingScreen
             </BodyText>
           </TouchableOpacity>
         </View>
+        </ScrollView>
 
         {/* Auth Bottom Sheet Modal */}
         <BottomSheetModal
@@ -376,8 +383,11 @@ export default function OnboardingScreen({ navigation, route }: OnboardingScreen
                 />
               </View>
 
-              <View
-                style={styles.sheetContent}
+              <ScrollView
+                style={styles.sheetScroll}
+                contentContainerStyle={styles.sheetContent}
+                keyboardShouldPersistTaps="handled"
+                showsVerticalScrollIndicator={false}
               >
                 <TitleText
                   style={[
@@ -700,7 +710,7 @@ export default function OnboardingScreen({ navigation, route }: OnboardingScreen
                 >
                   {t("auth.termsNote")}
                 </MutedText>
-              </View>
+              </ScrollView>
             </View>
         </BottomSheetModal>
       </View>
@@ -711,6 +721,12 @@ export default function OnboardingScreen({ navigation, route }: OnboardingScreen
 const styles = StyleSheet.create({
   screen: {
     flex: 1,
+  },
+  contentScroll: {
+    flex: 1,
+  },
+  contentContainer: {
+    flexGrow: 1,
     justifyContent: "space-between",
   },
   // --- Onboarding ---
@@ -784,6 +800,10 @@ const styles = StyleSheet.create({
   // --- Bottom Sheet ---
   sheet: {
     flexDirection: "column",
+    flexShrink: 1,
+  },
+  sheetScroll: {
+    flexShrink: 1,
   },
   dragHandleRow: {
     alignItems: "center",
