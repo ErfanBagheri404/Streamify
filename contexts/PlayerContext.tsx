@@ -1112,6 +1112,14 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
     cacheNotifyLanguageRef.current = settings.language;
   }, [settings.language]);
 
+  // Same staleness problem for the settings-off gate: the long-lived queue
+  // captures its own copy of postCacheNotification. Mirror the switch so a
+  // toggle during a run takes effect immediately.
+  const cacheNotifyEnabledRef = useRef(settings.autoCacheLikedSongs);
+  useEffect(() => {
+    cacheNotifyEnabledRef.current = settings.autoCacheLikedSongs;
+  }, [settings.autoCacheLikedSongs]);
+
   // Update color theme immediately when track changes (before loading completes)
   useEffect(() => {
     if (!currentTrack?.thumbnail) {
@@ -1283,7 +1291,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
    */
   const postCacheNotification = useCallback(
     (cooldownSeconds: number, force: boolean) => {
-      if (!settings.autoCacheLikedSongs) {
+      if (!cacheNotifyEnabledRef.current) {
         return;
       }
       const { total, remaining } = cacheQueueCounters({
@@ -1301,7 +1309,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
         { force },
       );
     },
-    [settings.autoCacheLikedSongs],
+    [],
   );
 
   const processLikedSongsCacheQueue = useCallback(async () => {
