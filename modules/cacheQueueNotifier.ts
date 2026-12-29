@@ -33,7 +33,20 @@ let permissionGranted = false;
 let lastPostedText: string | null = null;
 let lastPostedAt: number | null = null;
 let channelReady = false;
-let shown = false;
+// Posts and dismissals run in call order. Otherwise a dismissal that starts
+// before a newer post can resume between its schedule and cancel calls and
+// remove the run the user just started.
+let notificationOperation: Promise<void> = Promise.resolve();
+
+function enqueueNotificationOperation(
+  operation: () => Promise<void>,
+): Promise<void> {
+  const run = notificationOperation.then(operation, operation);
+  notificationOperation = run.catch((error) => {
+    console.warn("[CacheNotify] operation failed:", error);
+  });
+  return notificationOperation;
+}
 
 /**
  * Foreground presentation. Without this the OS drops the notification while
@@ -109,69 +122,72 @@ async function ensureAndroidChannel(): Promise<void> {
  * queue event: unchanged text and posts inside the throttle window are
  * dropped by `shouldPostCacheNotification`.
  */
-export async function updateCacheNotification(
+export function updateCacheNotification(
   state: CacheQueueNotifyState,
   options?: { force?: boolean },
 ): Promise<void> {
-  installCacheNotificationHandler();
-  const { title, body } = cacheQueueNotifyCopy(state);
-  const text = `${title}\n${body}`;
-  const now = Date.now();
-  if (
-    !shouldPostCacheNotification({
-      next: text,
-      last: lastPostedText,
-      lastPostedAt,
-      now,
-      force: options?.force,
-    })
-  ) {
-    return;
-  }
-  lastPostedText = text;
-  lastPostedAt = now;
+  return enqueueNotificationOperation(async () => {
+    installCacheNotificationHandler();
+    const { title, body } = cacheQueueNotifyCopy(state);
+    const text = `${title}\n${body}`;
+    const now = Date.now();
+    if (
+      !shouldPostCacheNotification({
+        next: text,
+        last: lastPostedText,
+        lastPostedAt,
+        now,
+        force: options?.force,
+      })
+    ) {
+      return;
+    }
+    lastPostedText = text;
+    lastPostedAt = now;
 
-  if (!(await ensureCacheNotificationPermission())) {
-    return;
-  }
-  await ensureAndroidChannel();
-  try {
-    await Notifications.scheduleNotificationAsync({
-      identifier: CACHE_NOTIFICATION_ID,
-      content: {
-        title,
-        body,
-        // Ongoing: the user must not be able to swipe away a notification
-        // that is still describing live work.
-        sticky: true,
-        autoDismiss: false,
-      },
-      // Channel-aware trigger object: on Android this delivers immediately
-      // into ANDROID_CHANNEL_ID; on iOS/web the channel key is stripped and
-      // the trigger resolves to the "deliver now" default.
-      trigger: { channelId: ANDROID_CHANNEL_ID },
-    });
-    shown = true;
-  } catch (error) {
-    console.warn("[CacheNotify] post failed:", error);
-  }
+    if (!(await ensureCacheNotificationPermission())) {
+      return;
+    }
+    await ensureAndroidChannel();
+    try {
+      // No liveness claim is needed: a native schedule can fail after the OS
+      // already accepted the sticky notice, and dismiss is always unconditional.
+      await Notifications.scheduleNotificationAsync({
+        identifier: CACHE_NOTIFICATION_ID,
+        content: {
+          title,
+          body,
+          // Ongoing: the user must not be able to swipe away a notification
+          // that is still describing live work.
+          sticky: true,
+          autoDismiss: false,
+        },
+        // Channel-aware trigger object: on Android this delivers immediately
+        // into ANDROID_CHANNEL_ID; on iOS/web the channel key is stripped and
+        // the trigger resolves to the "deliver now" default.
+        trigger: { channelId: ANDROID_CHANNEL_ID },
+      });
+    } catch (error) {
+      console.warn("[CacheNotify] post failed:", error);
+    }
+  });
 }
 
 /** Remove the notification. Called on drain, abort, and settings-off so a
  * finished run never leaves an orphaned "caching" notice in the shade. */
-export async function dismissCacheNotification(): Promise<void> {
-  lastPostedText = null;
-  lastPostedAt = null;
-  if (!shown) {
-    return;
-  }
-  shown = false;
-  try {
-    await Notifications.dismissNotificationAsync(CACHE_NOTIFICATION_ID);
-    await Notifications.cancelScheduledNotificationAsync(CACHE_NOTIFICATION_ID);
-  } catch (error) {
-    console.warn("[CacheNotify] dismiss failed:", error);
-  }
+export function dismissCacheNotification(): Promise<void> {
+  return enqueueNotificationOperation(async () => {
+    lastPostedText = null;
+    lastPostedAt = null;
+    // Unconditional: module state resets after a JS reload while the sticky
+    // Android notice can still be on screen. Never remember a previous clear.
+    try {
+      await Notifications.dismissNotificationAsync(CACHE_NOTIFICATION_ID);
+      await Notifications.cancelScheduledNotificationAsync(CACHE_NOTIFICATION_ID);
+    } catch (error) {
+      console.warn("[CacheNotify] dismiss failed:", error);
+    }
+  });
 }
 
 /** Test seam: reset module-level throttle/permission state. */
@@ -182,5 +198,4 @@ export function __resetCacheNotificationState(): void {
   lastPostedText = null;
   lastPostedAt = null;
   channelReady = false;
-  shown = false;
 }

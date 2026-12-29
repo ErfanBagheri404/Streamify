@@ -185,12 +185,17 @@ test('every notification post goes through the gated entry point', () => {
 test('the entry point refuses to post once auto-caching is off', () => {
   const start = pc.indexOf('const postCacheNotification = useCallback(');
   assert.ok(start > -1, 'postCacheNotification missing');
-  // The dep array sits on its own line, e.g. `    [settings.autoCacheLikedSongs],`.
-  const end = pc.indexOf('[settings.autoCacheLikedSongs],', start);
-  assert.ok(end > start, 'postCacheNotification dep array not found');
+  const end = pc.indexOf('\n  );', start);
+  assert.ok(end > start, 'postCacheNotification end not found');
   const body = pc.slice(start, end);
-  assert.match(body, /if \(!settings\.autoCacheLikedSongs\) \{\s*\n\s*return;/,
+  // The queue captures this callback, so reading `settings` here freezes the
+  // switch at first render. A live ref makes a mid-run toggle take effect.
+  assert.match(body, /if \(!cacheNotifyEnabledRef\.current\) \{/,
     'post must bail when the user turned auto-caching off');
+  assert.doesNotMatch(body, /settings\.autoCacheLikedSongs/,
+    'captured settings would freeze the auto-cache switch');
+  assert.match(pc, /cacheNotifyEnabledRef\.current = settings\.autoCacheLikedSongs/,
+    'the ref must follow the setting');
 });
 
 test('the queue dismisses the notification when it stops', () => {
@@ -224,31 +229,77 @@ test('queue reads locale from a live ref, not a captured settings object', () =>
   assert.doesNotMatch(queue, /settings\.language/);
 
   const postStart = pc.indexOf('const postCacheNotification = useCallback(');
-  // Deps span lines: the array closes on its own line, so match that.
-  const postEnd = pc.indexOf('\n    [settings.autoCacheLikedSongs],', postStart);
-  assert.ok(postEnd > postStart, 'postCacheNotification dep array not found');
+  // The deps close on their own line. Do not key off the setting name: the
+  // callback no longer depends on it, by design.
+  const postEnd = pc.indexOf('\n  );', postStart);
+  assert.ok(postEnd > postStart, 'postCacheNotification end not found');
   const post = pc.slice(postStart, postEnd);
   assert.match(post, /language: cacheNotifyLanguageRef\.current/,
     'the entry point must read locale from the ref');
   assert.match(pc, /cacheNotifyLanguageRef\.current = settings\.language/);
 });
 
-test('the run announces itself before the first track finishes', () => {
-  // A batch takes a while; if the only post lands after track 1 completes the
-  // user sees nothing for the whole first batch.
+test('the run announces itself only after real cache work is found', () => {
+  // The queue is polled every 130s; an empty scan must not post a sticky
+  // notice that describes work which never starts.
   const start = pc.indexOf('const processLikedSongsCacheQueue');
   const end = pc.indexOf('}, [resolveTrackStreamUrl', start);
   const body = pc.slice(start, end);
   const seed = body.indexOf('if (!cacheRunSeededRef.current) {');
   assert.ok(seed > -1, 'seed block missing');
-  // Scope to the seed block: the cooldown-exit post also passes force=true, so
-  // a plain indexOf would find that one and report a false pass.
   const seedEnd = body.indexOf('\n    }', seed);
   const seedBlock = body.slice(seed, seedEnd > -1 ? seedEnd : body.length);
-  const post = seedBlock.indexOf('postCacheNotification(0, true);');
-  assert.ok(post > -1, 'no forced post inside the seed block (run never announces itself)');
+  assert.doesNotMatch(seedBlock, /postCacheNotification\(0, true\);/,
+    'an empty scan must not announce a run');
+  const noTrack = body.indexOf('if (!nextTrackToCache) {');
+  const stream = body.indexOf('await resolveTrackStreamUrl(nextTrackToCache)');
+  const announce = body.indexOf('if (!announcedRun) {');
+  assert.ok(noTrack > -1 && stream > noTrack && announce > stream,
+    'announce only after a track survived the scan and stream resolution');
+  const afterStream = body.slice(stream, announce);
+  const failedGuard = afterStream.search(
+    /if \(!streamUrl \|\| streamUrl\.startsWith\("file:\/\/"\)\) \{[\s\S]*?continue;\s*\}/,
+  );
+  const abortedGuard = afterStream.search(
+    /if \(controller\.signal\.aborted\) \{[\s\S]*?continue;\s*\}/,
+  );
+  assert.ok(failedGuard > -1 && abortedGuard > failedGuard,
+    'failed and aborted resolutions must both skip before announcing');
+  assert.match(body.slice(announce, announce + 120), /announcedRun = true;[\s\S]*postCacheNotification\(0, true\);/);
   const progressPost = body.indexOf('postCacheNotification(0, false);');
-  assert.ok(progressPost > seedEnd, 'entry post must come before the per-track post');
+  assert.ok(progressPost > announce, 'entry post must come before the per-track post');
+});
+
+test('dismiss clears the native notification even after a JS reload', () => {
+  const notifier = fs.readFileSync(path.join(root, 'modules/cacheQueueNotifier.ts'), 'utf8');
+  const start = notifier.indexOf('export function dismissCacheNotification');
+  const end = notifier.indexOf('/** Test seam', start);
+  assert.ok(start > -1 && end > start, 'dismiss function seam missing');
+  const body = notifier.slice(start, end);
+  const code = notifier
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\/\/[^\n]*/g, '');
+  assert.doesNotMatch(code, /\bshown\b/,
+    'module state resets after reload; it must not gate the native dismiss');
+  assert.match(body,
+    /try \{\s*await Notifications\.dismissNotificationAsync\(CACHE_NOTIFICATION_ID\);\s*await Notifications\.cancelScheduledNotificationAsync\(CACHE_NOTIFICATION_ID\);/,
+    'a reload must unconditionally clear both the shade and queued notice');
+  assert.doesNotMatch(code, /\bnotificationMayExist\b/,
+    'no JS-memory liveness flag may skip the native dismiss');
+  assert.doesNotMatch(body.slice(body.indexOf('async () => {'), body.indexOf('try {')),
+    /\b(if|return)\b/,
+    'dismiss must not bail out before asking the OS to clear');
+});
+
+test('posts and dismissals are serialized so a stale dismiss cannot win', () => {
+  const notifier = fs.readFileSync(path.join(root, 'modules/cacheQueueNotifier.ts'), 'utf8');
+  // Both entry points must go through one ordered queue. Otherwise a dismiss
+  // can start first, a new run can post, and the dismiss's cancel lands last.
+  const serialized = notifier.match(/return enqueueNotificationOperation\(async \(\) => \{/g) || [];
+  assert.equal(serialized.length, 2,
+    'update and dismiss must both run on the notification queue');
+  assert.match(notifier, /const run = notificationOperation\.then\(operation, operation\);/,
+    'operations must preserve call order');
 });
 
 test('counters are seeded once per run, then reset on exit', () => {
@@ -286,8 +337,8 @@ test('the notification module never throws into the cache loop', () => {
   // Permission denied / dev client without notifications must not stop caching:
   // every exit path of updateCacheNotification has to swallow, not rethrow.
   const src = fs.readFileSync(path.join(root, 'modules/cacheQueueNotifier.ts'), 'utf8');
-  const start = src.indexOf('export async function updateCacheNotification');
-  const end = src.indexOf('export async function dismissCacheNotification', start);
+  const start = src.indexOf('export function updateCacheNotification');
+  const end = src.indexOf('export function dismissCacheNotification', start);
   const body = src.slice(start, end);
   assert.ok(start > -1 && end > start, 'updateCacheNotification seam missing');
   assert.match(body, /catch \(error\)/, 'a rejected notification promise would break the queue');

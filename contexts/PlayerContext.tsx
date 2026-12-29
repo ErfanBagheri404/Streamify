@@ -1112,6 +1112,14 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
     cacheNotifyLanguageRef.current = settings.language;
   }, [settings.language]);
 
+  // Same staleness problem for the settings-off gate: the long-lived queue
+  // captures its own copy of postCacheNotification. Mirror the switch so a
+  // toggle during a run takes effect immediately.
+  const cacheNotifyEnabledRef = useRef(settings.autoCacheLikedSongs);
+  useEffect(() => {
+    cacheNotifyEnabledRef.current = settings.autoCacheLikedSongs;
+  }, [settings.autoCacheLikedSongs]);
+
   // Update color theme immediately when track changes (before loading completes)
   useEffect(() => {
     if (!currentTrack?.thumbnail) {
@@ -1283,7 +1291,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
    */
   const postCacheNotification = useCallback(
     (cooldownSeconds: number, force: boolean) => {
-      if (!settings.autoCacheLikedSongs) {
+      if (!cacheNotifyEnabledRef.current) {
         return;
       }
       const { total, remaining } = cacheQueueCounters({
@@ -1301,7 +1309,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
         { force },
       );
     },
-    [settings.autoCacheLikedSongs],
+    [],
   );
 
   const processLikedSongsCacheQueue = useCallback(async () => {
@@ -1312,6 +1320,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
     isCacheQueueProcessingRef.current = true;
     const attemptedTrackIds = new Set<string>();
     let songsInBatch = 0;
+    let announcedRun = false;
 
     // Seed the notification counters once per run. The queue scans liked
     // songs in batches of 10, so the first scan pass tells us how many are
@@ -1334,10 +1343,6 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
         // Counting is best-effort; a failure just means the notification
         // starts from "everything remaining".
       }
-      // Announce the run before the first track finishes. A batch can take a
-      // while, and the user has to be able to see the work from the moment it
-      // starts - not only once something has already been cached.
-      postCacheNotification(0, true);
     }
 
     try {
@@ -1492,6 +1497,14 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
           cacheQueueAbortControllerRef.current = null;
           activeCacheTrackIdRef.current = null;
           continue;
+        }
+
+        // Announce only after a real track has survived the scan and stream
+        // resolution. The queue is polled every 130s; announcing during the
+        // seed phase made an empty pass post a sticky "caching" notice.
+        if (!announcedRun) {
+          announcedRun = true;
+          postCacheNotification(0, true);
         }
 
         setCacheProgress(
