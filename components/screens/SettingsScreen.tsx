@@ -46,7 +46,6 @@ import {
   useCommunityModalAutoShow,
 } from "../ui/CommunityModal";
 import {
-  buildCurrentLocalLibrarySyncSource,
   pushCloudLibrarySnapshot,
 } from "../../lib/cloud-library-sync";
 import {
@@ -566,17 +565,6 @@ export default function SettingsScreen({
       return;
     }
 
-    const { playlists, likedSongs, snapshot } =
-      await buildCurrentLocalLibrarySyncSource();
-
-    if (playlists.length === 0 && likedSongs.length === 0) {
-      setSyncFeedback({
-        tone: "error",
-        message: t("settings.syncEmpty"),
-      });
-      return;
-    }
-
     setIsSyncing(true);
     setSyncFeedback({
       tone: "info",
@@ -584,7 +572,7 @@ export default function SettingsScreen({
     });
 
     try {
-      const result = await pushCloudLibrarySnapshot(snapshot);
+      const result = await pushCloudLibrarySnapshot();
       setSyncFeedback({
         tone: "success",
         message: t("settings.syncSuccess", {
