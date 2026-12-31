@@ -23,6 +23,7 @@ import { sanitizeImageUrl } from "../components/core/image";
 import { subsonicService, type SubsonicTrack } from "./subsonicService";
 import type { Track } from "../contexts/PlayerContext";
 import { StorageService, type Playlist } from "../utils/storage";
+import { uuidv7 } from "../lib/library-sync-core";
 
 export type PlaylistImportSource =
   | "youtube"
@@ -840,7 +841,8 @@ export async function importPlaylistAsLocalPlaylist(
   const now = new Date().toISOString();
   const playlist: Playlist = {
     // Namespace by origin so a re-import replaces nothing but reads clearly.
-    id: `${result.source}:${result.sourceId}:${Date.now()}`,
+    // UUIDv7 keeps action-time ordering and cross-device uniqueness.
+    id: `${result.source}:${result.sourceId}:${uuidv7()}`,
     name: result.name || result.sourceId,
     description: result.sourceUrl,
     tracks,

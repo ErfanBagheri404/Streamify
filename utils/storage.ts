@@ -2,6 +2,10 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import { DeviceEventEmitter } from "react-native";
 import { Track } from "../contexts/PlayerContext";
 import {
+  captureMobileLikedSongsWrite,
+  captureMobilePlaylistsWrite,
+} from "../lib/library-sync-runtime";
+import {
   APP_SETTINGS_STORAGE_KEY,
   DEFAULT_APP_SETTINGS,
   LAST_SEARCH_STATE_KEY,
@@ -394,10 +398,12 @@ export const StorageService = {
   // Save liked songs to storage
   async saveLikedSongs(songs: Track[]): Promise<void> {
     try {
+      const previousSongs = await this.loadLikedSongs();
       const normalizedSongs = mergeTrackLists(songs, []);
       const jsonValue = JSON.stringify(normalizedSongs);
       await AsyncStorage.setItem(LIKED_SONGS_KEY, jsonValue);
       await this.updateSongMetadataCache(normalizedSongs);
+      await captureMobileLikedSongsWrite(previousSongs, normalizedSongs);
       emitLibraryUpdated();
     } catch (error) {
       console.error("Error saving liked songs:", error);
@@ -429,7 +435,9 @@ export const StorageService = {
   // Clear liked songs
   async clearLikedSongs(): Promise<void> {
     try {
+      const previousSongs = await this.loadLikedSongs();
       await AsyncStorage.removeItem(LIKED_SONGS_KEY);
+      await captureMobileLikedSongsWrite(previousSongs, []);
     } catch (error) {
       console.error("Error clearing liked songs:", error);
       throw error;
@@ -440,7 +448,12 @@ export const StorageService = {
   async addLikedSong(song: Track): Promise<void> {
     try {
       const likedSongs = await this.loadLikedSongs();
-      const updatedSongs = [...likedSongs, song];
+      const alreadyLiked = likedSongs.some(
+        (item) =>
+          item.id === song.id &&
+          normalizeTrackSource(item) === normalizeTrackSource(song),
+      );
+      const updatedSongs = alreadyLiked ? likedSongs : [...likedSongs, song];
       await this.saveLikedSongs(updatedSongs);
     } catch (error) {
       console.error("Error adding liked song:", error);
@@ -616,6 +629,7 @@ export const StorageService = {
   // Save playlists to storage
   async savePlaylists(playlists: Playlist[]): Promise<void> {
     try {
+      const previousPlaylists = await this.loadPlaylists();
       const normalizedPlaylists = playlists
         .map((playlist) => normalizePlaylistSnapshot(playlist))
         .filter((playlist): playlist is Playlist => Boolean(playlist));
@@ -624,6 +638,7 @@ export const StorageService = {
       await this.updateSongMetadataCache(
         normalizedPlaylists.flatMap((playlist) => playlist.tracks || []),
       );
+      await captureMobilePlaylistsWrite(previousPlaylists, normalizedPlaylists);
       emitLibraryUpdated();
     } catch (error) {
       console.error("Error saving playlists:", error);

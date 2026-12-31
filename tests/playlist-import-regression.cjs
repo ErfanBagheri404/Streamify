@@ -81,6 +81,7 @@ const STUBS = {
     fetchBackendRoute: async () => ({ ok: false, status: 503, json: async () => ({}) }),
   },
   '../utils/storage': { StorageService: { addPlaylist: async () => {} } },
+  '../lib/library-sync-core': { uuidv7: () => require('node:crypto').randomUUID() },
 };
 
 function loadPlaylistImport() {

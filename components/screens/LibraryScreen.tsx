@@ -26,6 +26,7 @@ import {
 } from "../../utils/storage";
 import { SliderSheet } from "../SliderSheet";
 import { Track } from "../../contexts/PlayerContext";
+import { uuidv7 } from "../../lib/library-sync-core";
 import { Screen as UiScreen } from "../ui/Screen";
 import { Chip as UiChip } from "../ui/Chip";
 import { SectionHeader as UiSectionHeader } from "../ui/SectionHeader";
@@ -560,7 +561,7 @@ export default function LibraryScreen({ navigation }: { navigation: any }) {
 
     try {
       const newPlaylist: Playlist = {
-        id: Date.now().toString(),
+        id: uuidv7(),
         name: newPlaylistName.trim(),
         description: newPlaylistDescription.trim(),
         tracks: [],

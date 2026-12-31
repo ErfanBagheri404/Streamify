@@ -1,10 +1,10 @@
 /* Run: node tests/cloud-library-sync-regression.cjs
  *
- * Regression: the cloud push is a full replace (delete-then-insert), so a GET
- * can observe a playlist row with zero tracks. That transient empty read must
- * not be treated as "deleted on another device" and wipe the local songs.
- * Legitimate deletions (remote playlist with some tracks still present) must
- * still propagate.
+ * Regression for the mobile cloud-library compatibility wrapper after the
+ * operation-sync migration: it must delegate to the durable outbox runtime,
+ * never write/delete whole library tables, and still work when the local
+ * library is empty. Core convergence/idempotency tests live in
+ * tests/library-sync-protocol.cjs and tests/library-sync-postgres.cjs.
  */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -22,153 +22,75 @@ async function check(name, fn) {
     console.log(`ok   ${name}`);
   } catch (error) {
     failures.push({ name, error });
-    console.log(`FAIL ${name}: ${error && error.message}`);
+    console.log(`FAIL ${name}: ${error && error.stack}`);
   }
 }
 
 const readRepoFile = (rel) => fs.readFileSync(path.join(root, rel), "utf8");
 
-// ---- in-memory Supabase ----------------------------------------------------
+// ---- stub runtime + Supabase client + StorageService -----------------------
 
-const db = { playlists: [], playlist_tracks: [], liked_tracks: [] };
+const runtime = {
+  accountId: null,
+  initCalls: [],
+  syncCalls: 0,
+  counts: { playlists: 1, likes: 2 },
+  pending: false,
+  result: { pushed: 2, pulledChanges: 3, cursor: "42" },
+  async initializeMobileLibrarySync(userId) {
+    runtime.initCalls.push(userId);
+    runtime.accountId = userId;
+  },
+  async syncMobileLibraryNow() {
+    runtime.syncCalls += 1;
+    return runtime.result;
+  },
+  async getMobileLibrarySyncAccountId() {
+    return runtime.accountId;
+  },
+  async getMobileMaterializedLibraryCounts() {
+    return { ...runtime.counts };
+  },
+  async hasPendingMobileLibrarySyncChanges() {
+    return runtime.pending;
+  },
+};
 
-function makeBuilder(table) {
-  const state = { op: "select", filters: [], payload: null, order: null };
-  const match = (row) =>
-    state.filters.every(([col, val]) =>
-      typeof val === "function" ? val(row[col]) : row[col] === val,
-    );
-  const run = () => {
-    if (state.op === "select") {
-      let rows = db[table].filter(match).map((row) => ({ ...row }));
-      if (state.order) {
-        const [col, opt] = state.order;
-        rows.sort(
-          (a, b) =>
-            String(a[col]).localeCompare(String(b[col])) *
-            (opt && opt.ascending === false ? -1 : 1),
-        );
-      }
-      return { data: rows, error: null };
-    }
-    if (state.op === "insert" || state.op === "upsert") {
-      if (state.op === "upsert") {
-        db[table] = db[table].filter((row) => !match(row));
-      }
-      const rows = state.payload.map((row, index) => ({
-        id: `${table}_id_${db[table].length + index}`,
-        ...row,
-      }));
-      db[table].push(...rows);
-      return { data: null, error: null };
-    }
-    if (state.op === "delete") {
-      const removed = db[table].filter(match);
-      db[table] = db[table].filter((row) => !match(row));
-      if (table === "playlists") {
-        // Mirror the playlist_tracks -> playlists FK cascade.
-        const ids = new Set(removed.map((row) => row.id));
-        db.playlist_tracks = db.playlist_tracks.filter(
-          (row) => !ids.has(row.playlist_id),
-        );
-      }
-      return { data: null, error: null };
-    }
-    throw new Error(`unexpected ${state.op}`);
-  };
-
-  const builder = {
-    select: () => builder,
-    eq: (col, value) => {
-      state.filters.push([col, value]);
-      return builder;
-    },
-    in: (col, values) => {
-      state.filters.push([col, (value) => values.includes(value)]);
-      return builder;
-    },
-    order: (col, opt) => {
-      state.order = [col, opt];
-      return builder;
-    },
-    delete: () => {
-      state.op = "delete";
-      return builder;
-    },
-    insert: (rows) => {
-      state.op = "insert";
-      state.payload = rows;
-      return builder;
-    },
-    upsert: (rows) => {
-      state.op = "upsert";
-      state.payload = rows;
-      return builder;
-    },
-    then: (resolve, reject) => {
-      try {
-        resolve(run());
-      } catch (error) {
-        reject(error);
-      }
-    },
-  };
-  return builder;
-}
-
+let authUser = { id: "user-1" };
 const supabase = {
   auth: {
-    getUser: async () => ({ data: { user: { id: "user-1" } }, error: null }),
+    getUser: async () => ({ data: { user: authUser }, error: null }),
   },
-  from: (table) => makeBuilder(table),
+  from() {
+    throw new Error("legacy whole-table Supabase writes must not be used");
+  },
 };
-
-// ---- in-memory StorageService ---------------------------------------------
-
-const kv = new Map();
-const storage = { playlists: [], likedSongs: [], knownLibraryTracks: [] };
+const storage = { playlists: [], likedSongs: [] };
 const StorageService = {
-  loadPlaylists: async () => storage.playlists,
-  savePlaylists: async (next) => {
-    storage.playlists = next;
+  async loadPlaylists() {
+    return storage.playlists;
   },
-  loadLikedSongs: async () => storage.likedSongs,
-  saveLikedSongs: async (next) => {
-    storage.likedSongs = next;
+  async loadLikedSongs() {
+    return storage.likedSongs;
   },
-  loadKnownLibraryTracks: async () => storage.knownLibraryTracks,
-  getItem: async (key) => kv.get(key),
-  setItem: async (key, value) => kv.set(key, value),
-  removeItem: async (key) => kv.delete(key),
 };
-
-// ---- load the real module with stubs --------------------------------------
+const metadata = {
+  hasPlaceholderTrackMetadata: () => false,
+  refreshStoredLibraryMetadata: async () => {},
+};
 
 const stubs = {
-  "../components/core/api": {
-    fetchWithRetry: async () => {
-      throw new Error("network disabled in test");
-    },
-    getSoundCloudApiV2Base: () => "",
-  },
-  "../components/core/image": {
-    pickBestImageUrl: (value) =>
-      typeof value === "string" ? value : undefined,
-    sanitizeImageUrl: (value) => value,
-  },
-  "./provider-endpoints": {
-    buildProviderUrlCandidates: () => [],
-    getProviderEndpoints: () => ({}),
-  },
-  "../modules/searchAPI": { searchAPI: {} },
   "../utils/storage": { StorageService },
   "./supabase/client": { getSupabaseClient: () => supabase },
+  "./library-track-metadata": metadata,
+  "./library-sync-runtime": runtime,
 };
 
 const js = ts.transpileModule(readRepoFile("lib/cloud-library-sync.ts"), {
   compilerOptions: {
     module: ts.ModuleKind.CommonJS,
     target: ts.ScriptTarget.ES2020,
+    esModuleInterop: true,
   },
 }).outputText;
 
@@ -183,116 +105,140 @@ new Function("require", "module", "exports", js)(
   moduleUnderTest,
   moduleUnderTest.exports,
 );
-const { syncCloudLibrarySnapshot } = moduleUnderTest.exports;
+const wrapper = moduleUnderTest.exports;
 
-// ---- fixtures --------------------------------------------------------------
-
-const BASE_SONGS = ["song1", "song2", "song3"];
-
-function trackRef(id) {
-  return { id, source: "local" };
+function track(id, source = "youtube") {
+  return { id, source, title: `Track ${id}` };
 }
 
-function localTrack(id) {
-  return {
-    id,
-    source: "local",
-    title: `Track ${id}`,
-    artist: "Artist",
-    url: "",
-    thumbnail: "",
-    duration: 100,
-  };
-}
+async function main() {
+  await check("syncCloudLibrarySnapshot initializes account and delegates to runtime", async () => {
+    runtime.accountId = null;
+    runtime.initCalls = [];
+    runtime.syncCalls = 0;
+    runtime.pending = true;
+    authUser = { id: "user-1" };
+    const result = await wrapper.syncCloudLibrarySnapshot();
+    assert.deepEqual(runtime.initCalls, ["user-1"]);
+    assert.equal(runtime.syncCalls, 1);
+    assert.deepEqual(result, {
+      source: "cloud",
+      syncedPlaylists: 1,
+      syncedLikes: 2,
+      pushed: 2,
+      pulledChanges: 3,
+      cursor: "42",
+      pendingLocalChanges: true,
+    });
 
-function seed({ localSongs, remoteSongs }) {
-  storage.playlists = [
-    {
-      id: "p1",
-      name: "My Mix",
-      description: "",
-      createdAt: 1700000000000,
-      tracks: localSongs.map(localTrack),
-    },
-  ];
-  storage.likedSongs = [];
-  kv.set(
-    "@last_synced_cloud_library_snapshot",
-    JSON.stringify({
+    await wrapper.syncCloudLibrarySnapshot();
+    assert.deepEqual(runtime.initCalls, ["user-1"], "same user is not reinitialized");
+    assert.equal(runtime.syncCalls, 2);
+  });
+
+  await check("account switch reinitializes for the new user; signed-out skips init", async () => {
+    runtime.accountId = "user-1";
+    runtime.initCalls = [];
+    authUser = { id: "user-2" };
+    await wrapper.syncCloudLibrarySnapshot();
+    assert.deepEqual(runtime.initCalls, ["user-2"]);
+
+    runtime.initCalls = [];
+    authUser = null;
+    const result = await wrapper.syncCloudLibrarySnapshot();
+    assert.deepEqual(runtime.initCalls, []);
+    assert.equal(typeof result.cursor, "string");
+  });
+
+  await check("empty library still syncs (no old early-return skip)", async () => {
+    authUser = { id: "user-1" };
+    runtime.accountId = "user-1";
+    runtime.counts = { playlists: 0, likes: 0 };
+    runtime.syncCalls = 0;
+    await wrapper.pushFullCloudLibrarySnapshot();
+    assert.equal(runtime.syncCalls, 1);
+    const result = await wrapper.syncCloudLibrarySnapshot();
+    assert.equal(result.source, "empty");
+    runtime.counts = { playlists: 1, likes: 2 };
+  });
+
+  await check("restoreCloudLibrary syncs then calls onLibraryHydrated", async () => {
+    authUser = { id: "user-1" };
+    runtime.accountId = "user-1";
+    let hydrated = 0;
+    const before = runtime.syncCalls;
+    const result = await wrapper.restoreCloudLibrary(undefined, {
+      onLibraryHydrated: () => {
+        hydrated += 1;
+      },
+    });
+    assert.equal(runtime.syncCalls, before + 1);
+    assert.equal(hydrated, 1);
+    assert.deepEqual(result, { restoredPlaylists: 1, restoredLikes: 2 });
+  });
+
+  await check("snapshot export normalizes local library and delegates pull", async () => {
+    authUser = { id: "user-1" };
+    runtime.accountId = "user-1";
+    storage.playlists = [
+      {
+        id: "p1",
+        name: "Mix",
+        description: "Desc",
+        createdAt: "2026-01-02T03:04:05Z",
+        tracks: [track("s1", "YouTube"), { id: "", source: "youtube" }, track("s2", "SoundCloud")],
+      },
+      { id: "p2", name: "Empty", createdAt: "2026-01-03T00:00:00Z", tracks: [] },
+    ];
+    storage.likedSongs = [track("l1", "YOUTUBE"), { id: "  " }];
+    const source = await wrapper.buildCurrentLocalLibrarySyncSource();
+    assert.equal(source.playlists.length, 2);
+    assert.equal(source.likedSongs.length, 2);
+    assert.deepEqual(source.snapshot, {
       playlists: [
         {
           id: "p1",
-          name: "My Mix",
+          name: "Mix",
+          description: "Desc",
+          createdAt: Date.parse("2026-01-02T03:04:05Z"),
+          songs: [
+            { id: "s1", source: "youtube" },
+            { id: "s2", source: "soundcloud" },
+          ],
+        },
+        {
+          id: "p2",
+          name: "Empty",
           description: "",
-          createdAt: 1700000000000,
-          songs: BASE_SONGS.map(trackRef),
+          createdAt: Date.parse("2026-01-03T00:00:00Z"),
+          songs: [],
         },
       ],
-      likedSongs: [],
-    }),
-  );
-  db.playlists = [
-    {
-      id: "playlist-row",
-      client_playlist_id: "p1",
-      name: "My Mix",
-      description: "",
-      created_at_client: "2026-01-01T00:00:00Z",
-      user_id: "user-1",
-    },
-  ];
-  db.playlist_tracks = remoteSongs.map((id, index) => ({
-    id: `playlist-track-${index}`,
-    playlist_id: "playlist-row",
-    user_id: "user-1",
-    track_id: id,
-    source: "local",
-  }));
-  db.liked_tracks = [];
-}
-
-const savedSongIds = () =>
-  storage.playlists[0].tracks.map((track) => track.id).sort();
-
-async function main() {
-  await check("transient empty remote read keeps local songs", async () => {
-    // Push is mid-replace: playlist row exists, its tracks read as empty.
-    seed({ localSongs: BASE_SONGS, remoteSongs: [] });
-    await syncCloudLibrarySnapshot();
-    assert.deepEqual(savedSongIds(), BASE_SONGS);
-    assert.equal(db.playlist_tracks.length, 3, "push re-uploads all songs");
-    const lastSynced = JSON.parse(
-      kv.get("@last_synced_cloud_library_snapshot"),
-    );
-    assert.deepEqual(
-      lastSynced.playlists[0].songs.map((song) => song.id).sort(),
-      BASE_SONGS,
-      "last-synced snapshot does not record the empty read",
-    );
-  });
-
-  await check("remote track deletion still propagates", async () => {
-    seed({
-      localSongs: BASE_SONGS,
-      remoteSongs: ["song1", "song2"],
+      likedSongs: [{ id: "l1", source: "youtube" }],
     });
-    await syncCloudLibrarySnapshot();
-    assert.deepEqual(savedSongIds(), ["song1", "song2"]);
-    assert.equal(db.playlist_tracks.length, 2, "push keeps the deletion");
+    const pulled = await wrapper.pullCloudLibrarySnapshot();
+    assert.deepEqual(pulled, source.snapshot);
   });
 
-  if (failures.length > 0) {
-    console.error(`\n${failures.length}/${checks} checks failed`);
-    for (const { name, error } of failures) {
-      console.error(`\n${name}\n${error && error.stack}`);
-    }
-    process.exit(1);
-  }
-  console.log(`\n${checks}/${checks} checks passed`);
-  process.exit(0);
+  await check("snapshot helpers and metadata re-exports stay compatible", async () => {
+    const empty = { playlists: [], likedSongs: [] };
+    assert.equal(wrapper.hasSnapshotDataExport(empty), false);
+    assert.equal(
+      wrapper.hasSnapshotDataExport({ playlists: [{ id: "p" }], likedSongs: [] }),
+      true,
+    );
+    assert.equal(wrapper.hasPlaceholderTrackMetadata, metadata.hasPlaceholderTrackMetadata);
+    assert.equal(wrapper.refreshStoredLibraryMetadata, metadata.refreshStoredLibraryMetadata);
+    assert.equal(await wrapper.readLastSyncedCloudLibrarySnapshot(), null);
+    await wrapper.saveLastSyncedCloudLibrarySnapshot({ playlists: [], likedSongs: [] });
+    await wrapper.clearLastSyncedCloudLibrarySnapshot();
+  });
+
+  console.log(`\n${checks - failures.length}/${checks} checks passed`);
+  if (failures.length > 0) process.exitCode = 1;
 }
 
 main().catch((error) => {
   console.error(error);
-  process.exit(1);
+  process.exitCode = 1;
 });

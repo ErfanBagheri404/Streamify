@@ -2,156 +2,87 @@ import { useEffect, useRef } from "react";
 import { AppState } from "react-native";
 import { useAuth } from "../hooks/useAuth";
 import { useSettings } from "../contexts/SettingsContext";
+import { refreshStoredLibraryMetadata } from "../lib/cloud-library-sync";
 import {
-  buildCurrentLocalLibrarySyncSource,
-  clearLastSyncedCloudLibrarySnapshot,
-  mergeCloudLibrarySnapshots,
-  pullCloudLibrarySnapshot,
-  pushFullCloudLibrarySnapshot,
-  restoreCloudLibrary,
-  saveLastSyncedCloudLibrarySnapshot,
-  syncCloudLibrarySnapshot,
-} from "../lib/cloud-library-sync";
+  clearMobileLibrarySyncSession,
+  initializeMobileLibrarySync,
+  isMobileLibraryProjectionEventActive,
+  subscribeMobileLibrarySyncProjection,
+  syncMobileLibraryNow,
+} from "../lib/library-sync-runtime";
 import { subscribeToLibraryUpdates } from "../utils/storage";
 import { debounce } from "../utils/formatters";
 
-const AUTO_PUSH_DEBOUNCE_MS = 4000;
+const AUTO_PUSH_DEBOUNCE_MS = 800;
+const PULL_FALLBACK_INTERVAL_MS = 45000;
 
 export function CloudLibraryBridge() {
   const { user, isConfigured, isLoading } = useAuth();
   const { settings } = useSettings();
   const autoSync = settings.autoSyncLibrary;
-  const restoredUserIdsRef = useRef<Set<string>>(new Set());
-  const latestRestoreRequestRef = useRef(0);
-  const autoPushInFlightRef = useRef(false);
+  const initializedUserIdRef = useRef<string | null>(null);
+  const syncInFlightRef = useRef(false);
 
-  // One-time restore on login.
+  // Initialize the server-authoritative operation sync for the signed-in user.
   useEffect(() => {
-    if (isLoading) {
-      return;
-    }
-
+    if (isLoading || !isConfigured) return;
     const userId = user?.id?.trim() || null;
-    if (!isConfigured) {
-      return;
-    }
-
     if (!userId) {
-      restoredUserIdsRef.current.clear();
-      void clearLastSyncedCloudLibrarySnapshot();
+      initializedUserIdRef.current = null;
+      void clearMobileLibrarySyncSession().catch(() => {});
       return;
     }
-
-    if (restoredUserIdsRef.current.has(userId)) {
-      return;
-    }
-
-    let isCancelled = false;
-
-    const restore = async (currentUserId: string) => {
-      const restoreRequestId = ++latestRestoreRequestRef.current;
-
-      try {
-        const remoteSnapshot = await pullCloudLibrarySnapshot();
-        if (
-          isCancelled ||
-          restoreRequestId !== latestRestoreRequestRef.current
-        ) {
-          return;
-        }
-
-        const localSource = await buildCurrentLocalLibrarySyncSource();
-        if (
-          isCancelled ||
-          restoreRequestId !== latestRestoreRequestRef.current
-        ) {
-          return;
-        }
-
-        const hasLocalData =
-          localSource.playlists.length > 0 || localSource.likedSongs.length > 0;
-        const hasRemoteData =
-          remoteSnapshot.playlists.length > 0 ||
-          remoteSnapshot.likedSongs.length > 0;
-
-        if (!hasRemoteData) {
-          await saveLastSyncedCloudLibrarySnapshot(remoteSnapshot);
-          if (
-            isCancelled ||
-            restoreRequestId !== latestRestoreRequestRef.current
-          ) {
-            return;
-          }
-          restoredUserIdsRef.current.add(currentUserId);
-          return;
-        }
-
-        const nextSnapshot = hasLocalData
-          ? mergeCloudLibrarySnapshots(localSource.snapshot, remoteSnapshot)
-          : remoteSnapshot;
-
-        await restoreCloudLibrary(nextSnapshot, {
-          deferTrackMetadataRefresh: false,
-        });
-        if (
-          isCancelled ||
-          restoreRequestId !== latestRestoreRequestRef.current
-        ) {
-          return;
-        }
-
-        await saveLastSyncedCloudLibrarySnapshot(nextSnapshot);
-        restoredUserIdsRef.current.add(currentUserId);
-      } catch {}
-    };
-
-    void restore(userId);
-
-    return () => {
-      isCancelled = true;
-    };
+    if (initializedUserIdRef.current === userId) return;
+    initializedUserIdRef.current = userId;
+    void initializeMobileLibrarySync(userId).catch(() => {
+      if (initializedUserIdRef.current === userId) {
+        initializedUserIdRef.current = null;
+      }
+    });
   }, [isConfigured, isLoading, user?.id]);
 
-  // Background auto-push on local library changes (debounced).
+  // Refresh placeholder track metadata after server mutations are projected.
   useEffect(() => {
-    if (!autoSync || !isConfigured || !user?.id) {
-      return;
-    }
-
-    const debouncedPush = debounce(() => {
-      if (autoPushInFlightRef.current) {
-        return;
-      }
-      autoPushInFlightRef.current = true;
-      void pushFullCloudLibrarySnapshot()
-        .catch(() => {})
-        .finally(() => {
-          autoPushInFlightRef.current = false;
-        });
-    }, AUTO_PUSH_DEBOUNCE_MS);
-
-    const unsubscribe = subscribeToLibraryUpdates(() => {
-      debouncedPush();
+    let cancelled = false;
+    const refresh = debounce(() => {
+      if (cancelled) return;
+      void refreshStoredLibraryMetadata().catch(() => {});
+    }, 600);
+    const unsubscribe = subscribeMobileLibrarySyncProjection(() => {
+      refresh();
     });
-
     return () => {
+      cancelled = true;
       unsubscribe();
     };
-  }, [autoSync, isConfigured, user?.id]);
+  }, []);
 
-  // Full sync when the app returns to foreground.
+  // Push durable outbox changes after local edits; Realtime/poll are just nudges.
   useEffect(() => {
-    if (!autoSync || !isConfigured || !user?.id) {
-      return;
-    }
+    if (!autoSync || !isConfigured || !user?.id) return;
 
-    const subscription = AppState.addEventListener("change", (nextState) => {
-      if (nextState === "active") {
-        void syncCloudLibrarySnapshot().catch(() => {});
-      }
+    const runSync = () => {
+      if (syncInFlightRef.current) return;
+      syncInFlightRef.current = true;
+      void syncMobileLibraryNow()
+        .catch(() => {})
+        .finally(() => {
+          syncInFlightRef.current = false;
+        });
+    };
+    const debouncedSync = debounce(runSync, AUTO_PUSH_DEBOUNCE_MS);
+    const unsubscribe = subscribeToLibraryUpdates(() => {
+      // Projection of server state emits the same local event; never re-sync in a loop.
+      if (isMobileLibraryProjectionEventActive()) return;
+      debouncedSync();
     });
-
+    const interval = setInterval(runSync, PULL_FALLBACK_INTERVAL_MS);
+    const subscription = AppState.addEventListener("change", (nextState) => {
+      if (nextState === "active") runSync();
+    });
     return () => {
+      unsubscribe();
+      clearInterval(interval);
       subscription.remove();
     };
   }, [autoSync, isConfigured, user?.id]);
