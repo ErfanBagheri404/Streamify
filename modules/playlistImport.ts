@@ -8,14 +8,21 @@
  *  — the Streamify Track minus the streaming concerns, which the
  *  existing resolver chain owns.
  *
- *  Sources (issue #65 phase 1):
+ *  Sources (issue #65 phase 1 + issue #35 Melotune port):
  *    - YouTube / YouTube Music  — youtubei browse (WEB_REMIX), same
  *      client family modules/innertube.ts already talks to.
  *    - SoundCloud               — beatseek /playlist, the same route
  *      components/screens/AlbumPlaylistScreen.tsx already reads.
+ *    - Spotify / Apple Music / Amazon Music — public page/embed HTML
+ *      parsed by the Melotune-derived parser, seeds matched to playable
+ *      YouTube Music catalog tracks through Streamify's own search.
+ *    - CSV / M3U / TXT / JSON   — pasted text or picked file, same matcher.
+ *      Melotune is MIT licensed (Copyright (c) 2024 Harsh S Shah); see
+ *      THIRD_PARTY_NOTICES.md and modules/melotunePlaylistImport.ts.
+ *      No unofficial JioSaavn API is called for matching.
  *
- *  Subsonic/Navidrome (.m3u, Deezer, ListenBrainz) is not wired yet;
- *  parsePlaylistUrl reports them as unsupported rather than guessing.
+ *  Deezer / iTunes albums / JioSaavn continue through the backend
+ *  /collection route; Subsonic playlists keep their server route.
  *******************************************************************/
 import { fetchBackendRoute } from "../lib/backend-api";
 import { getBeatseekApiBase } from "../components/core/api";
@@ -24,6 +31,21 @@ import { subsonicService, type SubsonicTrack } from "./subsonicService";
 import type { Track } from "../contexts/PlayerContext";
 import { StorageService, type Playlist } from "../utils/storage";
 import { uuidv7 } from "../lib/library-sync-core";
+import { searchAPI } from "./searchAPI";
+import {
+  cleanArtist,
+  cleanTrackTitle,
+  extractFirstHttpUrl,
+  extractSpotifyEntity,
+  extractYouTubePlaylistId,
+  fetchPlaylistFromUrl as fetchMelotunePlaylist,
+  matchTracks,
+  MELOTUNE_SOURCE_LABELS,
+  parseStructuredTextOrCsv,
+  type MatchCandidate,
+  type MelotuneSource,
+  type ParsedExternalPlaylist,
+} from "./melotunePlaylistImport";
 
 export type PlaylistImportSource =
   | "youtube"
@@ -33,7 +55,11 @@ export type PlaylistImportSource =
   | "spotify"
   | "deezer"
   | "itunes"
-  | "jiosaavn";
+  | "jiosaavn"
+  | "applemusic"
+  | "amazonmusic"
+  | "csv_or_text"
+  | "generic";
 
 export interface ImportedTrack {
   id: string;
@@ -773,12 +799,246 @@ async function fetchBackendCollection(
   };
 }
 
+function parseMelotuneDuration(value: unknown): number {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return Math.max(0, Math.round(value));
+  }
+  const text = String(value ?? "").trim();
+  if (!text) return 0;
+  if (/^\d+(?:\.\d+)?$/.test(text)) {
+    return Math.max(0, Math.round(Number(text)));
+  }
+  return parseClockDuration(text);
+}
+
+/**
+ * Catalog lookup for Melotune-style seeds. Uses Streamify's existing YouTube
+ * Music search (which owns the backend/Piped fallback) instead of Melotune's
+ * unofficial JioSaavn API, so every matched track has a playable stream id.
+ */
+async function searchMelotuneCandidates(query: string): Promise<MatchCandidate[]> {
+  let response: any;
+  try {
+    response = await (searchAPI as any).searchWithYouTubeMusic(query, "songs", 1, 5);
+  } catch (error) {
+    warn("YouTube Music search failed while matching playlist", error);
+    return [];
+  }
+  const items = Array.isArray(response?.items)
+    ? response.items
+    : Array.isArray(response)
+      ? response
+      : [];
+  const seen = new Set<string>();
+  const candidates: MatchCandidate[] = [];
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const kind = String(item.type || item.kind || "").toLowerCase();
+    if (
+      kind &&
+      (kind.includes("playlist") ||
+        kind.includes("album") ||
+        kind.includes("channel") ||
+        kind.includes("artist"))
+    ) {
+      continue;
+    }
+    const id = String(item.id || item.videoId || "").trim();
+    const title = String(item.title || item.name || "").trim();
+    if (!id || !title || seen.has(id)) continue;
+    seen.add(id);
+    const thumbValue =
+      item.thumbnailUrl ||
+      item.img ||
+      (typeof item.thumbnail === "string" ? item.thumbnail : item.thumbnail?.url) ||
+      item.artwork_url ||
+      (Array.isArray(item.thumbnails) && item.thumbnails.length
+        ? item.thumbnails[item.thumbnails.length - 1]?.url
+        : "");
+    candidates.push({
+      id,
+      title,
+      artist: String(
+        item.author ||
+          item.artist ||
+          item.subtitle ||
+          item.uploader ||
+          item.channel ||
+          "",
+      ),
+      duration: parseMelotuneDuration(
+        item.duration ?? item.lengthSeconds ?? item.length,
+      ),
+      thumbnail: sanitizeImageUrl(String(thumbValue || "")),
+    });
+    if (candidates.length >= 5) break;
+  }
+  return candidates;
+}
+
+function melotuneSourceId(
+  source: MelotuneSource,
+  sourceUrl: string,
+  title: string,
+): string {
+  const url = extractFirstHttpUrl(sourceUrl);
+  if (url) {
+    if (source === "spotify") {
+      return extractSpotifyEntity(url)?.[1] || "playlist";
+    }
+    if (source === "youtubemusic") {
+      return extractYouTubePlaylistId(url) || "playlist";
+    }
+    try {
+      const parsed = new URL(url);
+      const parts = parsed.pathname.split("/").filter(Boolean);
+      if (source === "applemusic") {
+        const playlistIndex = parts.indexOf("playlist");
+        return (
+          (playlistIndex >= 0 ? parts[playlistIndex + 2] : "") ||
+          parts[parts.length - 1] ||
+          "playlist"
+        );
+      }
+      if (source === "amazonmusic") {
+        const playlistsIndex = parts.indexOf("playlists");
+        return (
+          (playlistsIndex >= 0 ? parts[playlistsIndex + 1] : "") ||
+          parts[parts.length - 1] ||
+          "playlist"
+        );
+      }
+      return parts[parts.length - 1] || parsed.hostname.replace(/^www\./, "") || "link";
+    } catch {
+      return "playlist";
+    }
+  }
+  const slug = title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40);
+  return slug || "text";
+}
+
+async function convertMelotunePlaylist(
+  parsed: ParsedExternalPlaylist,
+  sourceUrl: string,
+  onProgress?: (loaded: number) => void,
+): Promise<PlaylistImportResult> {
+  const label = MELOTUNE_SOURCE_LABELS[parsed.source] || "Playlist";
+  const matchResult = await matchTracks(parsed.tracks, searchMelotuneCandidates, {
+    onProgress: (progress) => onProgress?.(progress.matched),
+  });
+
+  const tracks: ImportedTrack[] = matchResult.matches.map(({ seed, candidate }) => {
+    const title = cleanTrackTitle(candidate.title) || seed.title;
+    const artist =
+      cleanArtist(String(candidate.artist || "")) ||
+      seed.artist ||
+      "Unknown Artist";
+    const thumbnail = sanitizeImageUrl(String(candidate.thumbnail || ""));
+    return {
+      id: String(candidate.id),
+      title,
+      artist,
+      duration: candidate.duration || 0,
+      thumbnail,
+      url: `https://music.youtube.com/watch?v=${encodeURIComponent(candidate.id)}`,
+      source: "youtubemusic",
+    };
+  });
+
+  if (!tracks.length) {
+    throw new Error(
+      `No tracks from this ${label} playlist matched the YouTube Music catalog. Check that the playlist is public and try again.`,
+    );
+  }
+
+  const source = parsed.source as PlaylistImportSource;
+  const name = parsed.title?.trim() || `${label} Playlist`;
+  return {
+    source,
+    sourceId: melotuneSourceId(parsed.source, sourceUrl, name),
+    sourceUrl,
+    name,
+    owner: "Matched on YouTube Music",
+    thumbnail: sanitizeImageUrl(parsed.coverUrl || tracks[0]?.thumbnail || ""),
+    tracks,
+    skipped: matchResult.unmatched.map((seed) =>
+      seed.artist ? `${seed.title} - ${seed.artist}` : seed.title,
+    ),
+  };
+}
+
+async function resolveMelotuneUrlImport(
+  rawUrl: string,
+  onProgress?: (loaded: number) => void,
+): Promise<PlaylistImportResult> {
+  const parsed = await fetchMelotunePlaylist(rawUrl);
+  return convertMelotunePlaylist(parsed, extractFirstHttpUrl(rawUrl) || "", onProgress);
+}
+
+/** Import pasted CSV / M3U / TXT / JSON song lists (or a picked file's text). */
+export async function resolvePlaylistTextImport(
+  rawText: string,
+  suggestedTitle?: string,
+  onProgress?: (loaded: number) => void,
+): Promise<PlaylistImportResult> {
+  const parsed = parseStructuredTextOrCsv(rawText, suggestedTitle);
+  if (!parsed || !parsed.tracks.length) {
+    throw new Error(
+      "No tracks found in this playlist text. Paste one song per line, or a CSV, M3U or JSON playlist.",
+    );
+  }
+  return convertMelotunePlaylist(parsed, "", onProgress);
+}
+
+function isStructuredUrl(url: string): boolean {
+  return /\.(?:m3u8?|csv|txt|json)(?:$|[?#])/i.test(url);
+}
+
+function isMelotuneHost(url: string): boolean {
+  let host = "";
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  return (
+    host.includes("spotify.") ||
+    host.includes("spoti.fi") ||
+    host.includes("spotify.link") ||
+    host.includes("music.apple.com") ||
+    host.includes("amazon.") ||
+    host.includes("amzn.to")
+  );
+}
+
 export async function resolvePlaylistImport(
   raw: string,
   onProgress?: (loaded: number) => void,
 ): Promise<PlaylistImportResult> {
-  const parsed = parsePlaylistUrl(raw);
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) {
+    throw new Error("Unsupported playlist link (empty)");
+  }
+
+  const firstUrl = extractFirstHttpUrl(trimmed);
+  if (!firstUrl) {
+    // No URL: treat the pasted text / CSV / M3U / JSON as a track list.
+    return resolvePlaylistTextImport(trimmed, undefined, onProgress);
+  }
+
+  const parsed = parsePlaylistUrl(trimmed);
   if ("unsupported" in parsed) {
+    if (
+      parsed.unsupported === "itunes-no-album" ||
+      isMelotuneHost(firstUrl) ||
+      isStructuredUrl(firstUrl)
+    ) {
+      return resolveMelotuneUrlImport(trimmed, onProgress);
+    }
     throw new Error(`Unsupported playlist link (${parsed.unsupported})`);
   }
 
@@ -788,8 +1048,22 @@ export async function resolvePlaylistImport(
   if (parsed.kind === "soundcloud") {
     return fetchSoundCloudPlaylist(parsed.playlistId);
   }
+  if (parsed.kind === "spotify") {
+    // Melotune parses the public embed/page and resolves full playable
+    // YouTube Music matches. Keep the backend preview collection as a
+    // fallback for pages the HTML parser cannot read.
+    try {
+      return await resolveMelotuneUrlImport(trimmed, onProgress);
+    } catch (error) {
+      warn("Melotune Spotify import failed; trying backend collection", error);
+      return fetchBackendCollection(
+        "spotify",
+        parsed.playlistId,
+        parsed.album ? "album" : "playlist",
+      );
+    }
+  }
   if (
-    parsed.kind === "spotify" ||
     parsed.kind === "deezer" ||
     parsed.kind === "itunes" ||
     parsed.kind === "jiosaavn"
@@ -803,10 +1077,8 @@ export async function resolvePlaylistImport(
   if (parsed.kind === "subsonic") {
     return fetchSubsonicPlaylist(parsed.playlistId);
   }
-  // .m3u / .m3u8 needs a file picker plus a media-index build step; it is
-  // not wired, so refuse it loudly rather than half-importing it.
   if (parsed.kind === "m3u") {
-    throw new Error("Unsupported playlist link (m3u)");
+    return resolveMelotuneUrlImport(trimmed, onProgress);
   }
   throw new Error("Unsupported playlist link (unknown)");
 }

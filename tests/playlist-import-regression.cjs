@@ -70,6 +70,28 @@ function loadImageModule() {
   return module.exports;
 }
 
+function loadMelotuneImportModule() {
+  // Pure module: no imports, so it runs under Node as-is after transpiling.
+  const js = ts.transpileModule(
+    readRepoFile('modules/melotunePlaylistImport.ts'),
+    {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+    },
+  ).outputText;
+  const module = { exports: {} };
+  // eslint-disable-next-line no-new-func
+  new Function('require', 'module', 'exports', js)(
+    (specifier) => {
+      throw new Error(`unexpected require(${specifier}) in melotunePlaylistImport.ts`);
+    },
+    module,
+    module.exports,
+  );
+  return module.exports;
+}
+
+const MELOTUNE = loadMelotuneImportModule();
+
 const STUBS = {
   '../components/core/api': { getBeatseekApiBase: () => 'https://beatseek.io/api' },
   '../components/core/image': loadImageModule(),
@@ -82,6 +104,13 @@ const STUBS = {
   },
   '../utils/storage': { StorageService: { addPlaylist: async () => {} } },
   '../lib/library-sync-core': { uuidv7: () => require('node:crypto').randomUUID() },
+  // Melotune port (issue #35): the real pure parser/matcher + a search stub.
+  './melotunePlaylistImport': MELOTUNE,
+  './searchAPI': {
+    searchAPI: {
+      searchWithYouTubeMusic: async () => ({ items: [] }),
+    },
+  },
 };
 
 function loadPlaylistImport() {
@@ -474,11 +503,93 @@ async function main() {
     }
   });
 
-  await check('unsupported sources (m3u, Deezer, iTunes) are refused, not half-imported', () => {
+  await check('Melotune sources are wired and unsupported links are still refused', () => {
     const source = readRepoFile('modules/playlistImport.ts');
-    assert.match(source, /if \(parsed\.kind === "m3u"\)/);
-    assert.match(source, /throw new Error\("Unsupported playlist link \(m3u\)"\)/);
+    assert.match(source, /fetchPlaylistFromUrl as fetchMelotunePlaylist/);
+    assert.match(source, /import \{ searchAPI \} from "\.\/searchAPI"/);
+    assert.match(source, /resolvePlaylistTextImport/);
     assert.match(source, /throw new Error\(`Unsupported playlist link \(\$\{parsed\.unsupported\}\)`\)/);
+    const melotune = readRepoFile('modules/melotunePlaylistImport.ts');
+    assert.ok(
+      !/jiosaavn\.sumit\.co|saavn\.sumit\.co/i.test(melotune),
+      'must not call the unofficial JioSaavn API',
+    );
+    assert.match(melotune, /AbortController/);
+    assert.match(melotune, /PlaylistImportBlockedError/);
+    assert.match(readRepoFile('THIRD_PARTY_NOTICES.md'), /Copyright \(c\) 2024 Harsh S Shah/);
+  });
+
+  await check('pasted CSV/text imports match through YouTube Music search (no JioSaavn API)', async () => {
+    const searchStub = STUBS['./searchAPI'].searchAPI;
+    const original = searchStub.searchWithYouTubeMusic;
+    const queries = [];
+    searchStub.searchWithYouTubeMusic = async (query) => {
+      queries.push(query);
+      if (query.includes('Kesariya')) {
+        return {
+          items: [
+            { id: 'kesariya1', title: 'Kesariya', author: 'Arijit Singh', duration: '268', thumbnailUrl: 'https://i.ytimg.com/vi/kesariya1/hq.jpg' },
+            { id: 'kesariyaRemix', title: 'Kesariya (Slowed & Lofi Remix)', author: 'Arijit Singh', duration: '240' },
+          ],
+        };
+      }
+      if (query.includes('Apna Bana Le')) {
+        return {
+          items: [
+            { id: 'apna1', title: 'Apna Bana Le', author: 'Sachin-Jigar, Arijit Singh', duration: '4:21', img: 'https://i.ytimg.com/vi/apna1/hq.jpg' },
+          ],
+        };
+      }
+      return { items: [] };
+    };
+    try {
+      const imported = await IMPORT.resolvePlaylistTextImport(
+        'Track Name,Artist Name(s)\nKesariya,Arijit Singh\nApna Bana Le,Sachin-Jigar; Arijit Singh\nMissing Song,Nobody',
+        'My Playlist',
+      );
+      assert.equal(imported.name, 'My Playlist');
+      assert.equal(imported.source, 'csv_or_text');
+      assert.equal(imported.tracks.length, 2);
+      assert.deepEqual(imported.tracks.map((track) => track.id), ['kesariya1', 'apna1']);
+      assert.equal(imported.tracks[0].title, 'Kesariya');
+      assert.equal(imported.tracks[0].source, 'youtubemusic');
+      assert.equal(imported.tracks[0].duration, 268);
+      assert.equal(imported.tracks[1].duration, 261);
+      assert.equal(imported.tracks[1].url, 'https://music.youtube.com/watch?v=apna1');
+      assert.deepEqual(imported.skipped, ['Missing Song - Nobody']);
+      assert.ok(queries.some((query) => query.includes('Kesariya Arijit Singh')));
+      assert.ok(queries.some((query) => query.includes('Apna Bana Le Sachin-Jigar')));
+    } finally {
+      searchStub.searchWithYouTubeMusic = original;
+    }
+  });
+
+  await check('pasted text routes through resolvePlaylistImport when no URL is present', async () => {
+    const searchStub = STUBS['./searchAPI'].searchAPI;
+    const original = searchStub.searchWithYouTubeMusic;
+    searchStub.searchWithYouTubeMusic = async () => ({
+      items: [{ id: 'shayad1', title: 'Shayad', author: 'Arijit Singh', duration: '4:07' }],
+    });
+    try {
+      const imported = await IMPORT.resolvePlaylistImport('1. Shayad by Arijit Singh');
+      assert.equal(imported.source, 'csv_or_text');
+      assert.equal(imported.tracks.length, 1);
+      assert.equal(imported.tracks[0].id, 'shayad1');
+      assert.equal(imported.tracks[0].artist, 'Arijit Singh');
+    } finally {
+      searchStub.searchWithYouTubeMusic = original;
+    }
+  });
+
+  await check('the import sheet wires file picking for CSV/M3U/TXT/JSON', () => {
+    const sheet = readRepoFile('components/PlaylistImportSheet.tsx');
+    assert.match(sheet, /pickPlaylistFile/);
+    assert.match(sheet, /resolvePlaylistTextImport/);
+    assert.match(sheet, /t\("library\.importPlaylistPickFile"/);
+    assert.match(sheet, /multiline/);
+    const fileModule = readRepoFile('modules/melotunePlaylistFile.ts');
+    assert.match(fileModule, /DocumentPicker\.getDocumentAsync/);
+    assert.match(fileModule, /FileSystem\.readAsStringAsync/);
   });
 
   console.log(`\n${checks - failures.length}/${checks} checks passed`);
