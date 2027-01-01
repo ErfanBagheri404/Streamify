@@ -16,8 +16,13 @@ import { getAppFontFamily, getTextDirectionStyle } from "../utils/fonts";
 import {
   importPlaylistAsLocalPlaylist,
   resolvePlaylistImport,
+  resolvePlaylistTextImport,
   type PlaylistImportResult,
 } from "../modules/playlistImport";
+import {
+  pickPlaylistFile,
+  playlistTitleFromFileName,
+} from "../modules/melotunePlaylistFile";
 import { AccentButton } from "./ui/Button";
 import { BodyText, MutedText, TitleText } from "./ui/Text";
 
@@ -63,6 +68,36 @@ export function PlaylistImportSheet({
       setStatus("");
     } catch (error) {
       console.warn("[PlaylistImportSheet] resolve failed:", error);
+      setResult(null);
+      setStatus(
+        error instanceof Error
+          ? error.message
+          : t("library.importPlaylistFailed"),
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePickFile = async () => {
+    if (busy) return;
+    setBusy(true);
+    setResult(null);
+    setStatus(t("library.importPlaylistResolving"));
+    try {
+      const picked = await pickPlaylistFile();
+      if (!picked) {
+        setStatus("");
+        return;
+      }
+      const resolved = await resolvePlaylistTextImport(
+        picked.text,
+        playlistTitleFromFileName(picked.name),
+      );
+      setResult(resolved);
+      setStatus("");
+    } catch (error) {
+      console.warn("[PlaylistImportSheet] file import failed:", error);
       setResult(null);
       setStatus(
         error instanceof Error
@@ -149,9 +184,34 @@ export function PlaylistImportSheet({
                 </TouchableOpacity>
               </View>
 
-              <MutedText style={styles.label}>
-                {t("library.importPlaylistLinkLabel")}
-              </MutedText>
+              <View style={styles.labelRow}>
+                <MutedText style={styles.label}>
+                  {t("library.importPlaylistLinkLabel")}
+                </MutedText>
+                <TouchableOpacity
+                  onPress={handlePickFile}
+                  disabled={busy}
+                  accessibilityRole="button"
+                  accessibilityLabel={t("library.importPlaylistPickFile")}
+                  style={[
+                    styles.pickFileButton,
+                    {
+                      backgroundColor: colors.surface2,
+                      borderColor: colors.borderSubtle,
+                      opacity: busy ? 0.45 : 1,
+                    },
+                  ]}
+                >
+                  <Ionicons
+                    name="document-attach-outline"
+                    size={15}
+                    color={colors.foreground}
+                  />
+                  <BodyText style={{ color: colors.foreground }}>
+                    {t("library.importPlaylistPickFile")}
+                  </BodyText>
+                </TouchableOpacity>
+              </View>
               <TextInput
                 value={link}
                 onChangeText={setLink}
@@ -159,7 +219,9 @@ export function PlaylistImportSheet({
                 placeholderTextColor={colors.muted}
                 autoCapitalize="none"
                 autoCorrect={false}
-                keyboardType="url"
+                multiline
+                numberOfLines={4}
+                textAlignVertical="top"
                 style={[
                   styles.input,
                   {
@@ -319,6 +381,23 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     paddingVertical: 12,
     fontSize: 15,
+    minHeight: 104,
+  },
+  labelRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+    flexWrap: "wrap",
+  },
+  pickFileButton: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 11,
+    paddingVertical: 6,
   },
   hint: {
     fontSize: 12,
